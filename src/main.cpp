@@ -21,14 +21,19 @@ constexpr uint32_t DRAW_INTERVAL_MS = 1000;
 constexpr uint32_t DEFAULT_UPDATE_SEC = 30;
 constexpr uint32_t MIN_PRICE_REQUEST_MS = 15000;
 constexpr uint32_t MIN_CHART_REQUEST_MS = 60000;
+constexpr uint32_t MIN_TICKER_REQUEST_MS = 60000;
+constexpr uint32_t TICKER_SCROLL_MS = 90;
 constexpr uint32_t RATE_LIMIT_BACKOFF_MS = 180000;
 constexpr uint8_t SPEAKER_VOLUME = 170;
 constexpr uint8_t WIFI_PAGE_SIZE = 5;
 constexpr uint8_t HISTORY_SIZE = 48;
+constexpr uint8_t TICKER_MAX_ITEMS = 8;
 
 struct Coin { const char* id; const char* symbol; const char* name; };
 struct Currency { const char* code; const char* label; };
 struct PriceSource { const char* code; const char* label; };
+struct TickerAsset { const char* id; const char* symbol; };
+struct TickerSet { const char* label; const TickerAsset* assets; uint8_t count; };
 
 const Coin COINS[] = {
   {"bitcoin","BTC","Bitcoin"}, {"ethereum","ETH","Ethereum"},
@@ -51,15 +56,34 @@ const Currency CURRENCIES[] = {
 const PriceSource SOURCES[] = {
   {"coingecko","CoinGecko"}, {"coinbase","Coinbase"}, {"binance","Binance"},
 };
+const TickerAsset TOP_TICKER[] = {
+  {"bitcoin","BTC"}, {"ethereum","ETH"}, {"solana","SOL"}, {"binancecoin","BNB"},
+  {"ripple","XRP"}, {"dogecoin","DOGE"}, {"cardano","ADA"}, {"the-open-network","TON"},
+};
+const TickerAsset DEFI_TICKER[] = {
+  {"uniswap","UNI"}, {"chainlink","LINK"}, {"aave","AAVE"}, {"maker","MKR"},
+  {"lido-dao","LDO"}, {"curve-dao-token","CRV"}, {"arbitrum","ARB"}, {"optimism","OP"},
+};
+const TickerAsset MEME_TICKER[] = {
+  {"dogecoin","DOGE"}, {"shiba-inu","SHIB"}, {"pepe","PEPE"}, {"bonk","BONK"},
+  {"dogwifcoin","WIF"}, {"floki","FLOKI"}, {"brett","BRETT"}, {"mog-coin","MOG"},
+};
+const TickerSet TICKER_SETS[] = {
+  {"Top", TOP_TICKER, sizeof(TOP_TICKER) / sizeof(TOP_TICKER[0])},
+  {"DeFi", DEFI_TICKER, sizeof(DEFI_TICKER) / sizeof(DEFI_TICKER[0])},
+  {"Meme", MEME_TICKER, sizeof(MEME_TICKER) / sizeof(MEME_TICKER[0])},
+  {"Selected", nullptr, 0},
+};
 constexpr uint8_t COIN_COUNT = sizeof(COINS) / sizeof(COINS[0]);
 constexpr uint8_t CUR_COUNT = sizeof(CURRENCIES) / sizeof(CURRENCIES[0]);
 constexpr uint8_t SRC_COUNT = sizeof(SOURCES) / sizeof(SOURCES[0]);
+constexpr uint8_t TICKER_SET_COUNT = sizeof(TICKER_SETS) / sizeof(TICKER_SETS[0]);
 
 enum ChartMode : uint8_t { CHART_LIVE, CHART_10M, CHART_1H, CHART_1D, CHART_1MO, CHART_COUNT };
 
 struct AppConfig {
   String ssid, password, coingeckoKey;
-  uint8_t coinIndex = 0, currencyIndex = 0, sourceIndex = 0;
+  uint8_t coinIndex = 0, currencyIndex = 0, sourceIndex = 0, tickerSetIndex = 0;
   bool alertEnabled = false, alertAbove = true;
   double alertPrice = 0.0;
   uint32_t updateSec = DEFAULT_UPDATE_SEC;
@@ -70,6 +94,7 @@ AppConfig cfg;
 double currentPrice = NAN, previousPrice = NAN, change24h = NAN;
 uint32_t lastUpdatedAt = 0, lastFetchMs = 0, lastPriceRequestMs = 0;
 uint32_t lastChartRequestMs = 0, rateLimitUntilMs = 0, lastDrawMs = 0;
+uint32_t lastTickerRequestMs = 0, lastTickerScrollMs = 0;
 uint32_t wifiConnectStartMs = 0, wifiConnectPaintMs = 0;
 uint8_t historyCount = 0, historicalCount = 0;
 double priceHistory[HISTORY_SIZE] = {};
@@ -78,12 +103,15 @@ ChartMode chartMode = CHART_LIVE;
 bool wifiReady = false, qrMode = false, editAlertMode = false, infoMode = false;
 bool wifiListMode = false, wifiPasswordMode = false, wifiConnectingMode = false;
 bool pendingInitialFetch = false, alertTriggered = false;
+uint16_t tickerOffset = 0;
 int16_t wifiNetworkCount = 0, selectedNetwork = 0;
 String selectedWifiSsid, wifiPasswordInput, alertInput, statusLine = "Booting";
+String tickerText = "M Top loading...";
 
 uint8_t activeCoin() { if (cfg.coinIndex >= COIN_COUNT) cfg.coinIndex = 0; return cfg.coinIndex; }
 uint8_t activeCurrency() { if (cfg.currencyIndex >= CUR_COUNT) cfg.currencyIndex = 0; return cfg.currencyIndex; }
 uint8_t activeSource() { if (cfg.sourceIndex >= SRC_COUNT) cfg.sourceIndex = 0; return cfg.sourceIndex; }
+uint8_t activeTickerSet() { if (cfg.tickerSetIndex >= TICKER_SET_COUNT) cfg.tickerSetIndex = 0; return cfg.tickerSetIndex; }
 
 int findCurrencyByCode(const String& code) {
   for (uint8_t i = 0; i < CUR_COUNT; ++i) {
@@ -102,6 +130,34 @@ const char* chartModeLabel() {
   }
 }
 
+const char* tickerSetLabel() {
+  return TICKER_SETS[activeTickerSet()].label;
+}
+
+uint8_t collectTickerAssets(const char* ids[], const char* symbols[], uint8_t maxItems) {
+  uint8_t count = 0;
+  if (activeTickerSet() != TICKER_SET_COUNT - 1) {
+    const TickerSet& set = TICKER_SETS[activeTickerSet()];
+    for (uint8_t i = 0; i < set.count && count < maxItems; ++i) {
+      ids[count] = set.assets[i].id;
+      symbols[count] = set.assets[i].symbol;
+      ++count;
+    }
+    return count;
+  }
+
+  ids[count] = COINS[activeCoin()].id;
+  symbols[count] = COINS[activeCoin()].symbol;
+  ++count;
+  for (uint8_t i = 0; i < sizeof(TOP_TICKER) / sizeof(TOP_TICKER[0]) && count < maxItems; ++i) {
+    if (String(TOP_TICKER[i].id).equals(COINS[activeCoin()].id)) continue;
+    ids[count] = TOP_TICKER[i].id;
+    symbols[count] = TOP_TICKER[i].symbol;
+    ++count;
+  }
+  return count;
+}
+
 void loadConfig() {
   cfg.ssid = prefs.getString("ssid", "");
   cfg.password = prefs.getString("pass", "");
@@ -109,6 +165,7 @@ void loadConfig() {
   cfg.coinIndex = prefs.getUChar("coin", 0);
   cfg.currencyIndex = prefs.getUChar("cur", 0);
   cfg.sourceIndex = prefs.getUChar("source", 0);
+  cfg.tickerSetIndex = prefs.getUChar("ticker", 0);
   cfg.alertEnabled = prefs.getBool("alert_on", false);
   cfg.alertAbove = prefs.getBool("alert_above", true);
   cfg.alertPrice = prefs.getDouble("alert_price", 0.0);
@@ -122,6 +179,7 @@ void saveConfig() {
   prefs.putUChar("coin", activeCoin());
   prefs.putUChar("cur", activeCurrency());
   prefs.putUChar("source", activeSource());
+  prefs.putUChar("ticker", activeTickerSet());
   prefs.putBool("alert_on", cfg.alertEnabled);
   prefs.putBool("alert_above", cfg.alertAbove);
   prefs.putDouble("alert_price", cfg.alertPrice);
@@ -205,6 +263,21 @@ String priceUrl() {
   url += "&vs_currencies=";
   url += CURRENCIES[activeCurrency()].code;
   url += "&include_24hr_change=true&include_last_updated_at=true";
+  return url;
+}
+
+String tickerUrl() {
+  const char* ids[TICKER_MAX_ITEMS];
+  const char* symbols[TICKER_MAX_ITEMS];
+  uint8_t count = collectTickerAssets(ids, symbols, TICKER_MAX_ITEMS);
+  String url = "https://api.coingecko.com/api/v3/simple/price?ids=";
+  for (uint8_t i = 0; i < count; ++i) {
+    if (i) url += ",";
+    url += ids[i];
+  }
+  url += "&vs_currencies=";
+  url += CURRENCIES[activeCurrency()].code;
+  url += "&include_24hr_change=true";
   return url;
 }
 
@@ -426,6 +499,49 @@ bool fetchPrice(bool force = false) {
   return true;
 }
 
+String compactChange(double change) {
+  if (isnan(change)) return "--";
+  String s = change >= 0.0 ? "+" : "";
+  s += String(change, fabs(change) >= 10.0 ? 1 : 2);
+  s += "%";
+  return s;
+}
+
+bool fetchTickerTape(bool force = false) {
+  if (wifiConnectingMode || wifiListMode || wifiPasswordMode) return false;
+  if (!force && lastTickerRequestMs != 0 && millis() - lastTickerRequestMs < MIN_TICKER_REQUEST_MS) return false;
+  if (force) lastTickerRequestMs = 0;
+
+  JsonDocument doc;
+  if (!requestJson(tickerUrl(), doc, true, MIN_TICKER_REQUEST_MS, lastTickerRequestMs)) return false;
+
+  const char* ids[TICKER_MAX_ITEMS];
+  const char* symbols[TICKER_MAX_ITEMS];
+  uint8_t count = collectTickerAssets(ids, symbols, TICKER_MAX_ITEMS);
+  String line = String(tickerSetLabel()) + "  ";
+  uint8_t added = 0;
+  String changeKey = String(CURRENCIES[activeCurrency()].code) + "_24h_change";
+  for (uint8_t i = 0; i < count; ++i) {
+    JsonVariantConst node = doc[ids[i]];
+    if (node.isNull() || node[CURRENCIES[activeCurrency()].code].isNull()) continue;
+    double price = node[CURRENCIES[activeCurrency()].code].as<double>();
+    double change = node[changeKey].is<double>() ? node[changeKey].as<double>() : NAN;
+    if (added > 0) line += "  |  ";
+    line += symbols[i];
+    line += " ";
+    line += compactPrice(price);
+    line += " ";
+    line += compactChange(change);
+    ++added;
+  }
+
+  if (added == 0) return false;
+  tickerText = line + "  |  ";
+  tickerOffset = 0;
+  statusLine = String("Ticker ") + tickerSetLabel();
+  return true;
+}
+
 void playHappyChime() {
   const uint16_t notes[] = {880, 1175, 1397, 1760};
   M5Cardputer.Speaker.setVolume(SPEAKER_VOLUME);
@@ -463,13 +579,20 @@ uint16_t marketAccentColor() {
 void drawChart(int x, int y, int w, int h) {
   M5Cardputer.Display.drawRect(x, y, w, h, TFT_DARKGREY);
   M5Cardputer.Display.fillRect(x + 1, y + 1, w - 2, h - 2, TFT_BLACK);
+  const int labelW = 34;
+  const int plotX = x + labelW;
+  const int plotW = w - labelW - 3;
+  M5Cardputer.Display.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+  M5Cardputer.Display.setFont(&fonts::Font0);
+  M5Cardputer.Display.drawString(chartModeLabel(), x + 4, y + 4);
+  M5Cardputer.Display.drawFastVLine(plotX - 3, y + 3, h - 6, TFT_DARKGREY);
 
   const double* data = (chartMode == CHART_LIVE) ? priceHistory : historicalHistory;
   uint8_t count = (chartMode == CHART_LIVE) ? historyCount : historicalCount;
   if (count < 2) {
     M5Cardputer.Display.setTextColor(TFT_DARKGREY, TFT_BLACK);
     M5Cardputer.Display.setTextDatum(middle_center);
-    M5Cardputer.Display.drawString("waiting data", x + w / 2, y + h / 2);
+    M5Cardputer.Display.drawString("waiting data", plotX + plotW / 2, y + h / 2);
     M5Cardputer.Display.setTextDatum(top_left);
     return;
   }
@@ -481,20 +604,16 @@ void drawChart(int x, int y, int w, int h) {
   }
   if (fabs(mx - mn) < 0.0000001) mx = mn + 1.0;
 
-  int lastX = x + 2;
+  int lastX = plotX + 1;
   int lastY = y + h - 3 - static_cast<int>((data[0] - mn) * (h - 6) / (mx - mn));
   for (uint8_t i = 1; i < count; ++i) {
-    int px = x + 2 + (w - 5) * i / (count - 1);
+    int px = plotX + 1 + (plotW - 3) * i / (count - 1);
     int py = y + h - 3 - static_cast<int>((data[i] - mn) * (h - 6) / (mx - mn));
     M5Cardputer.Display.drawLine(lastX, lastY, px, py, marketAccentColor());
     M5Cardputer.Display.drawLine(lastX, lastY + 1, px, py + 1, marketAccentColor());
     lastX = px;
     lastY = py;
   }
-
-  M5Cardputer.Display.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
-  M5Cardputer.Display.setFont(&fonts::Font0);
-  M5Cardputer.Display.drawString(chartModeLabel(), x + 4, y + 4);
 }
 
 void drawBoldString(const String& text, int x, int y, uint16_t color, uint16_t bg) {
@@ -507,6 +626,32 @@ String pairName() {
   String symbol = COINS[activeCoin()].symbol;
   symbol.toUpperCase();
   return symbol + "/" + CURRENCIES[activeCurrency()].label;
+}
+
+void drawTickerBand() {
+  const int y = 80;
+  const int h = 18;
+  const int screenW = M5Cardputer.Display.width();
+  M5Cardputer.Display.fillRect(0, y, screenW, h, TFT_BLACK);
+  M5Cardputer.Display.setFont(&fonts::Font2);
+  M5Cardputer.Display.setTextSize(1);
+  M5Cardputer.Display.setTextColor(TFT_WHITE, TFT_BLACK);
+
+  String line = tickerText.length() > 0 ? tickerText : String("M ") + tickerSetLabel() + " loading...";
+  int textW = M5Cardputer.Display.textWidth(line);
+  int x = screenW - static_cast<int>(tickerOffset);
+  M5Cardputer.Display.drawString(line, x, y + 2);
+  if (x + textW + 28 < screenW) M5Cardputer.Display.drawString(line, x + textW + 32, y + 2);
+}
+
+void updateTickerScroll() {
+  if (millis() - lastTickerScrollMs < TICKER_SCROLL_MS) return;
+  lastTickerScrollMs = millis();
+  M5Cardputer.Display.setFont(&fonts::Font2);
+  int textW = M5Cardputer.Display.textWidth(tickerText.length() > 0 ? tickerText : String("M ") + tickerSetLabel());
+  tickerOffset += 3;
+  if (tickerOffset > textW + M5Cardputer.Display.width() + 32) tickerOffset = 0;
+  drawTickerBand();
 }
 
 void drawMainScreen() {
@@ -525,12 +670,14 @@ void drawMainScreen() {
 
   M5Cardputer.Display.setFont(&fonts::Font2);
   M5Cardputer.Display.setTextColor(TFT_WHITE, bg);
-  String meta = String("I-info W-wifi X-src G-") + chartModeLabel();
-  M5Cardputer.Display.drawString(meta, 8, 74);
+  String meta = String("I-info W-wifi M-") + tickerSetLabel() + " G-" + chartModeLabel();
+  M5Cardputer.Display.drawString(meta, 8, 65);
+  drawTickerBand();
+  M5Cardputer.Display.setFont(&fonts::Font0);
   M5Cardputer.Display.setTextColor(TFT_LIGHTGREY, bg);
-  M5Cardputer.Display.drawString(statusLine, 8, 91);
+  M5Cardputer.Display.drawString(statusLine, 8, 100);
 
-  drawChart(6, 104, 228, 28);
+  drawChart(6, 108, 228, 24);
 }
 
 void drawInfoScreen() {
@@ -542,9 +689,11 @@ void drawInfoScreen() {
   M5Cardputer.Display.printf("%s %s\n", M5CRYPTO_TARGET_NAME, pairName().c_str());
   M5Cardputer.Display.setTextColor(TFT_WHITE, TFT_BLACK);
   M5Cardputer.Display.println(", / coin   ;/. fiat   X source");
-  M5Cardputer.Display.println("G chart    F/Space price");
+  M5Cardputer.Display.println("G chart    M ticker");
+  M5Cardputer.Display.println("F/Space price");
   M5Cardputer.Display.println("W wifi     Tab QR");
   M5Cardputer.Display.println("T target   E alert   R above/below");
+  M5Cardputer.Display.printf("Ticker: %s\n", tickerSetLabel());
   M5Cardputer.Display.printf("Src: %s  Alert: %s\n", SOURCES[activeSource()].label,
                              cfg.alertEnabled ? "on" : "off");
   M5Cardputer.Display.printf("Target: %s %.6g\n", cfg.alertAbove ? ">=" : "<=", cfg.alertPrice);
@@ -647,6 +796,9 @@ void resetMarketData() {
   lastFetchMs = 0;
   lastPriceRequestMs = 0;
   lastChartRequestMs = 0;
+  lastTickerRequestMs = 0;
+  tickerOffset = 0;
+  tickerText = String("M ") + tickerSetLabel() + " loading...";
 }
 
 void selectCoin(int delta) {
@@ -678,6 +830,16 @@ void nextChartMode() {
   historicalCount = 0;
   lastChartRequestMs = 0;
   if (chartMode != CHART_LIVE) fetchHistoricalChart();
+}
+
+void nextTickerSet() {
+  cfg.tickerSetIndex = (activeTickerSet() + 1) % TICKER_SET_COUNT;
+  saveConfig();
+  lastTickerRequestMs = 0;
+  tickerOffset = 0;
+  tickerText = String("M ") + tickerSetLabel() + " loading...";
+  statusLine = String("Ticker ") + tickerSetLabel();
+  fetchTickerTape(true);
 }
 
 void handleAlertInput(const Keyboard_Class::KeysState& keys) {
@@ -809,6 +971,7 @@ void handleWiFiConnectState() {
     if (pendingInitialFetch) {
       pendingInitialFetch = false;
       fetchPrice(true);
+      fetchTickerTape(true);
     }
     drawMainScreen();
     return;
@@ -870,6 +1033,7 @@ void handleKeyboard() {
   else if (M5Cardputer.Keyboard.isKeyPressed('.')) selectCurrency(1);
   else if (M5Cardputer.Keyboard.isKeyPressed('x') || M5Cardputer.Keyboard.isKeyPressed('X')) selectSource();
   else if (M5Cardputer.Keyboard.isKeyPressed('g') || M5Cardputer.Keyboard.isKeyPressed('G')) nextChartMode();
+  else if (M5Cardputer.Keyboard.isKeyPressed('m') || M5Cardputer.Keyboard.isKeyPressed('M')) nextTickerSet();
   else if (M5Cardputer.Keyboard.isKeyPressed('w') || M5Cardputer.Keyboard.isKeyPressed('W')) startWifiScan();
   else if (M5Cardputer.Keyboard.isKeyPressed('f') || M5Cardputer.Keyboard.isKeyPressed('F') || keys.space) fetchPrice(true);
   else if (M5Cardputer.Keyboard.isKeyPressed('e') || M5Cardputer.Keyboard.isKeyPressed('E')) {
@@ -926,10 +1090,15 @@ void loop() {
       !wifiPasswordMode && !qrMode && !editAlertMode && !infoMode) {
     if (fetchPrice(false)) {
       checkAlert();
+      fetchTickerTape(false);
+      drawMainScreen();
+    } else if (fetchTickerTape(false)) {
       drawMainScreen();
     } else if (millis() - lastDrawMs > DRAW_INTERVAL_MS) {
       lastDrawMs = millis();
       drawMainScreen();
+    } else {
+      updateTickerScroll();
     }
   }
   delay(5);
